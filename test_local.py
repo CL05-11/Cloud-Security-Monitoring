@@ -3,52 +3,37 @@ Cloud Security Monitoring System
 test_local.py — Run detection logic locally without AWS.
 
 Usage:
-    python test_local.py
-
-This mocks out DynamoDB and SNS so you can test detection rules
-on your laptop before deploying to Lambda.
+    python3 test_local.py
 """
 
-import json
+import sys
 import time
-import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 # ---------------------------------------------------------------
-# Mock AWS services before importing our modules
+# Mock boto3 BEFORE importing any project modules
 # ---------------------------------------------------------------
-# boto3 - AWS SDK for Python — connects Lambda to DynamoDB and SNS for alert storage and notifications
-import boto3
-from unittest.mock import patch
-
-# Patch boto3 so no real AWS calls are made
-mock_dynamodb = MagicMock()
-mock_sns = MagicMock()
-
-# Simulate DynamoDB counter returning 0 (first occurrence)
 mock_table = MagicMock()
-mock_table.update_item.return_value = {"Attributes": {"count": 1}}
-mock_table.query.return_value = {"Items": []}  # No duplicates
+mock_table.query.return_value = {"Items": []}
 mock_table.put_item.return_value = {}
-mock_dynamodb.Table.return_value = mock_table
+mock_sns = MagicMock()
 mock_sns.publish.return_value = {"MessageId": "mock-message-id"}
 
-with patch("boto3.resource", return_value=mock_dynamodb), \
-     patch("boto3.client", return_value=mock_sns):
+mock_boto3 = MagicMock()
+mock_boto3.resource.return_value.Table.return_value = mock_table
+mock_boto3.client.return_value = mock_sns
+sys.modules["boto3"] = mock_boto3
 
-    from detection_rules import DetectionEngine
-    from alert_manager import AlertManager
+# Now safe to import project modules
+from detection_rules import DetectionEngine
+from alert_manager import AlertManager
 
+# Inject mock table directly into engine
 engine = DetectionEngine()
-engine.counters_table = mock_table  # inject mock table
-
-manager = AlertManager()
-manager.alerts_table = mock_table
-manager.sns_client = mock_sns
-
+engine.counters_table = mock_table
 
 # ---------------------------------------------------------------
-# Sample log events to test against
+# Sample test events
 # ---------------------------------------------------------------
 SAMPLE_EVENTS = [
     {
@@ -60,7 +45,20 @@ SAMPLE_EVENTS = [
             "log_group": "/aws/ec2/auth",
             "timestamp": int(time.time()),
         },
-        "expect_rules": []
+        "expect_rules": ["EXTERNAL_IP_ACCESS"],
+        "counter_value": 1
+    },
+    {
+        "name": "Brute force login (5+ failures same IP)",
+        "event": {
+            "event_type": "failed_login",
+            "source_ip": "203.0.113.42",
+            "username": "jsmith",
+            "log_group": "/aws/ec2/auth",
+            "timestamp": int(time.time()),
+        },
+        "expect_rules": ["BRUTE_FORCE_LOGIN", "EXTERNAL_IP_ACCESS"],
+        "counter_value": 6
     },
     {
         "name": "External IP unauthorized access",
@@ -71,7 +69,8 @@ SAMPLE_EVENTS = [
             "log_group": "/aws/ec2/app",
             "timestamp": int(time.time()),
         },
-        "expect_rules": ["UNAUTHORIZED_ACCESS", "EXTERNAL_IP_ACCESS"]
+        "expect_rules": ["UNAUTHORIZED_ACCESS", "EXTERNAL_IP_ACCESS"],
+        "counter_value": 0
     },
     {
         "name": "Internal IP unauthorized access (no external alert)",
@@ -82,7 +81,8 @@ SAMPLE_EVENTS = [
             "log_group": "/aws/ec2/app",
             "timestamp": int(time.time()),
         },
-        "expect_rules": ["UNAUTHORIZED_ACCESS"]
+        "expect_rules": ["UNAUTHORIZED_ACCESS"],
+        "counter_value": 0
     },
     {
         "name": "Root account usage via CloudTrail",
@@ -94,7 +94,8 @@ SAMPLE_EVENTS = [
             "log_group": "aws-cloudtrail-logs",
             "timestamp": int(time.time()),
         },
-        "expect_rules": ["ROOT_ACCOUNT_USAGE", "EXTERNAL_IP_ACCESS"]
+        "expect_rules": ["ROOT_ACCOUNT_USAGE", "EXTERNAL_IP_ACCESS"],
+        "counter_value": 0
     },
     {
         "name": "CloudTrail disabled (attacker covering tracks)",
@@ -106,18 +107,20 @@ SAMPLE_EVENTS = [
             "log_group": "aws-cloudtrail-logs",
             "timestamp": int(time.time()),
         },
-        "expect_rules": ["CLOUDTRAIL_DISABLED", "EXTERNAL_IP_ACCESS"]
+        "expect_rules": ["CLOUDTRAIL_DISABLED", "EXTERNAL_IP_ACCESS"],
+        "counter_value": 0
     },
     {
         "name": "Activity from unapproved region",
         "event": {
             "eventName": "DescribeInstances",
             "source_ip": "203.0.113.99",
-            "awsRegion": "ap-southeast-1",  # Not in approved list
+            "awsRegion": "ap-southeast-1",
             "log_group": "aws-cloudtrail-logs",
             "timestamp": int(time.time()),
         },
-        "expect_rules": ["UNUSUAL_REGION_ACTIVITY", "EXTERNAL_IP_ACCESS"]
+        "expect_rules": ["UNUSUAL_REGION_ACTIVITY", "EXTERNAL_IP_ACCESS"],
+        "counter_value": 0
     },
     {
         "name": "Admin user activity",
@@ -128,7 +131,8 @@ SAMPLE_EVENTS = [
             "log_group": "/aws/ec2/auth",
             "timestamp": int(time.time()),
         },
-        "expect_rules": ["PRIVILEGED_USER_ACTIVITY"]
+        "expect_rules": ["PRIVILEGED_USER_ACTIVITY"],
+        "counter_value": 0
     },
 ]
 
@@ -144,13 +148,15 @@ def run_tests():
     for test in SAMPLE_EVENTS:
         print(f"\nTest: {test['name']}")
 
-        # Simulate brute force by making counter return high value for that test
-        if "brute force" in test["name"].lower():
-            mock_table.update_item.return_value = {"Attributes": {"count": 6}}
-        elif test["event"].get("event_type") == "failed_login":
-            mock_table.update_item.return_value = {"Attribute": {"count": 1}}
-        else:
-            mock_table.update_item.return_value = {"Attributes": {"count": 1}}
+        # Reset mock completely before each test
+        mock_table.reset_mock()
+        mock_table.query.return_value = {"Items": []}
+        mock_table.put_item.return_value = {}
+
+        # Set counter to exact value defined per test case
+        mock_table.update_item.return_value = {
+            "Attributes": {"count": test["counter_value"]}
+        }
 
         findings = engine.analyze(test["event"])
         fired_rules = [f["rule_id"] for f in findings]
@@ -165,7 +171,6 @@ def run_tests():
             print("  FAIL ✗")
             failed += 1
 
-        # Print finding details
         for finding in findings:
             print(f"    [{finding['severity']}] {finding['rule_id']}: {finding['description'][:80]}...")
 
