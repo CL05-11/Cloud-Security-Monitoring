@@ -7,9 +7,21 @@ and returns a Finding dict if the rule fires, or None.
 
 The DetectionEngine runs all rules and returns a list of findings.
 Stateful rules (e.g. brute force counting) use DynamoDB counters.
+
+Rules:
+    1. Brute Force Login
+    2. Unauthorized Access
+    3. Privileged User Activity
+    4. External IP Access
+    5. Root Account Usage
+    6. CloudTrail Disabled
+    7. Unusual Region Activity
+    8. XSS Attempt          ← NEW
+    9. SQL Injection         ← NEW
 """
 
 import os
+import re
 import time
 import boto3
 import logging
@@ -27,6 +39,43 @@ TRUSTED_IP_PREFIXES = ["10.", "172.16.", "192.168."]
 
 # Privileged usernames that warrant extra scrutiny
 PRIVILEGED_USERS = {"root", "admin", "administrator", "superuser"}
+
+# XSS attack patterns aligned with OWASP Top 10
+XSS_PATTERNS = [
+    r"<script.*?>",
+    r"</script>",
+    r"javascript\s*:",
+    r"onerror\s*=",
+    r"onload\s*=",
+    r"onclick\s*=",
+    r"onmouseover\s*=",
+    r"alert\s*\(",
+    r"document\.cookie",
+    r"document\.write",
+    r"eval\s*\(",
+    r"<iframe.*?>",
+    r"<img.*?onerror",
+    r"<svg.*?onload",
+]
+
+# SQL injection patterns aligned with OWASP Top 10
+SQL_PATTERNS = [
+    r"union\s+select",
+    r"drop\s+table",
+    r"drop\s+database",
+    r"insert\s+into",
+    r"delete\s+from",
+    r"update\s+.+\s+set",
+    r"'.*or.*'.*=.*'",
+    r"or\s+1\s*=\s*1",
+    r"and\s+1\s*=\s*1",
+    r";\s*drop",
+    r";\s*delete",
+    r"--\s*$",
+    r"/\*.*?\*/",
+    r"xp_cmdshell",
+    r"exec\s*\(",
+]
 
 
 def make_finding(rule_id: str, severity: str, title: str,
@@ -49,6 +98,9 @@ def make_finding(rule_id: str, severity: str, title: str,
 class DetectionEngine:
     """Runs all detection rules against a parsed log event."""
 
+    def __init__(self):
+        self.counters_table = counters_table
+
     def analyze(self, event: dict) -> list[dict]:
         findings = []
 
@@ -60,6 +112,8 @@ class DetectionEngine:
             self.rule_root_account_usage,
             self.rule_cloudtrail_disabled,
             self.rule_multiple_regions,
+            self.rule_xss_attempt,        # NEW
+            self.rule_sql_injection,      # NEW
         ]
 
         for rule in rules:
@@ -167,7 +221,7 @@ class DetectionEngine:
         event_type = event.get("event_type", "")
         event_name = event.get("eventName", "")
         is_security_event = event_type in ("failed_login", "unauthorized_access", "privileged_action")
-        is_cloudtrail_event = bool(event_name)  # any CloudTrail event has eventName
+        is_cloudtrail_event = bool(event_name)
         if not is_security_event and not is_cloudtrail_event:
             return None
 
@@ -188,7 +242,6 @@ class DetectionEngine:
     # day-to-day operations. Any root activity is CRITICAL.
     # ------------------------------------------------------------------
     def rule_root_account_usage(self, event: dict) -> Optional[dict]:
-        # Check CloudTrail userIdentity field
         user_identity = event.get("userIdentity", {})
         user_type = user_identity.get("type", "")
         username = (event.get("username") or "").lower()
@@ -233,7 +286,6 @@ class DetectionEngine:
     # Detects API activity originating from regions your org doesn't use.
     # ------------------------------------------------------------------
     def rule_multiple_regions(self, event: dict) -> Optional[dict]:
-        # List of regions your organization actually operates in
         approved_regions = {"us-east-1", "us-west-2", "ca-central-1"}
 
         aws_region = event.get("awsRegion", "")
@@ -253,6 +305,75 @@ class DetectionEngine:
         )
 
     # ------------------------------------------------------------------
+    # Rule 8: XSS Attempt — NEW
+    # Detects cross-site scripting patterns in request data.
+    # Aligned with OWASP Top 10 A03:2021 Injection.
+    # Scans raw_message, request_uri, and username fields.
+    # ------------------------------------------------------------------
+    def rule_xss_attempt(self, event: dict) -> Optional[dict]:
+        # Check all fields that could carry user-supplied input
+        fields_to_check = [
+            event.get("raw_message", ""),
+            event.get("request_uri", ""),
+            event.get("username", ""),
+            event.get("user_agent", ""),
+        ]
+        message = " ".join(str(f) for f in fields_to_check if f)
+
+        if not message.strip():
+            return None
+
+        for pattern in XSS_PATTERNS:
+            if re.search(pattern, message, re.IGNORECASE):
+                return make_finding(
+                    rule_id="XSS_ATTEMPT",
+                    severity="HIGH",
+                    title="XSS Attack Pattern Detected",
+                    description=(
+                        f"Cross-site scripting pattern detected in request from "
+                        f"IP {event.get('source_ip', 'unknown')}. "
+                        f"Pattern matched: {pattern}. "
+                        f"Aligned with OWASP Top 10 A03:2021."
+                    ),
+                    event=event
+                )
+        return None
+
+    # ------------------------------------------------------------------
+    # Rule 9: SQL Injection — NEW
+    # Detects SQL injection patterns in request data.
+    # Aligned with OWASP Top 10 A03:2021 Injection.
+    # Scans raw_message and request_uri fields.
+    # ------------------------------------------------------------------
+    def rule_sql_injection(self, event: dict) -> Optional[dict]:
+        # Check fields that commonly carry SQL injection payloads
+        fields_to_check = [
+            event.get("raw_message", ""),
+            event.get("request_uri", ""),
+            event.get("query_string", ""),
+        ]
+        message = " ".join(str(f) for f in fields_to_check if f)
+
+        if not message.strip():
+            return None
+
+        for pattern in SQL_PATTERNS:
+            if re.search(pattern, message, re.IGNORECASE):
+                return make_finding(
+                    rule_id="SQL_INJECTION",
+                    severity="HIGH",
+                    title="SQL Injection Attempt Detected",
+                    description=(
+                        f"SQL injection pattern detected in request from "
+                        f"IP {event.get('source_ip', 'unknown')}. "
+                        f"Pattern matched: {pattern}. "
+                        f"Aligned with OWASP Top 10 A03:2021."
+                    ),
+                    event=event
+                )
+        return None
+
+    # ------------------------------------------------------------------
     # Internal helper: increment a rolling counter in DynamoDB.
     # Uses TTL to automatically expire old counters.
     # Returns the current count after incrementing.
@@ -260,7 +381,7 @@ class DetectionEngine:
     def _increment_counter(self, key: str, window_seconds: int) -> int:
         expiry = int(time.time()) + window_seconds
         try:
-            response = counters_table.update_item(
+            response = self.counters_table.update_item(
                 Key={"counter_key": key},
                 UpdateExpression=(
                     "SET #count = if_not_exists(#count, :zero) + :one, "
