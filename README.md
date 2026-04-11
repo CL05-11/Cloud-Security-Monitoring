@@ -133,4 +133,4 @@ See [setup_aws.md](setup_aws.md) for full step-by-step instructions including:
 
 **Damanpreet Kaur Nanrhe**  
 Information Security Analyst | BSc Computer Science, Simon Fraser University  
-[LinkedIn](www.linkedin.com/in/damannanrhe) | damannanrhe@gmail.com
+[LinkedIn]([www.linkedin.com/in/damannanrhe](https://www.linkedin.com/in/damannanrhe/)) | damannanrhe@gmail.com
